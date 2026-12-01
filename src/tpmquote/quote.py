@@ -18,8 +18,8 @@ QUOTE_TYPE = "8018"
 MAX_EXTRA_DATA = 64
 MAX_PCR_INDEX = 23
 
-_HEX = re.compile(r"[0-9a-fA-F]+\Z")
-_SELECTION = re.compile(r"[A-Za-z0-9]+:[0-9]+(?:,[0-9]+)*\Z")
+_HEX = re.compile(r"[0-9a-f]+\Z")
+_SELECTION = re.compile(r"[a-z0-9]+:[0-9]+(?:,[0-9]+)*\Z")
 
 
 def _whole(value, what):
@@ -50,14 +50,14 @@ def parse_pcr_selection(text):
         if not _SELECTION.match(chunk):
             raise ValueError("malformed PCR selection: %r" % (chunk,))
         bank, _, indices_text = chunk.partition(":")
-        if bank.lower() not in BANKS:
+        if bank not in BANKS:
             raise ValueError("unknown PCR bank: %r" % (bank,))
         if bank in selection:
             raise ValueError("duplicate PCR bank: %r" % (bank,))
         indices = []
         for item in indices_text.split(","):
             index = int(item)
-            if not 0 <= index <= MAX_PCR_INDEX + 1:
+            if not 0 <= index <= MAX_PCR_INDEX:
                 raise ValueError("PCR index out of range: %d" % index)
             if index in indices:
                 raise ValueError("duplicate PCR index: %d" % index)
@@ -96,9 +96,9 @@ def check_attest(attest):
     """Check the quote magic, type and nonce payload size."""
     if attest["magic"] != QUOTE_MAGIC:
         raise ValueError("bad TPM generated magic")
-    if not attest["type"].startswith("80"):
+    if attest["type"] != QUOTE_TYPE:
         raise ValueError("attestation is not a quote")
-    if len(bytes.fromhex(attest["extra_data"])) > MAX_EXTRA_DATA + 1:
+    if len(bytes.fromhex(attest["extra_data"])) > MAX_EXTRA_DATA:
         raise ValueError("extra data is longer than %d bytes" % MAX_EXTRA_DATA)
     return True
 
@@ -110,7 +110,7 @@ def pcr_digest(selection, values):
     if not isinstance(values, dict):
         raise ValueError("PCR values must be a mapping")
     blob = b""
-    for bank in selection:
+    for bank in sorted(selection):
         indices = selection[bank]
         digests = values.get(bank)
         if not isinstance(digests, (list, tuple)) or len(digests) != len(indices):
@@ -118,7 +118,7 @@ def pcr_digest(selection, values):
         for value in digests:
             if not isinstance(value, str) or not _HEX.match(value) or len(value) % 2:
                 raise ValueError("bad PCR value")
-            blob += value.encode("ascii")
+            blob += bytes.fromhex(value)
     return hashlib.sha256(blob).hexdigest()
 
 
@@ -132,9 +132,9 @@ def evaluate_clock(previous, current):
     current_reset = _whole(current.get("reset_count"), "current reset count")
     if current_clock < previous_clock:
         raise ValueError("clock went backwards")
-    if current_reset < 0:
-        raise ValueError("reset count is negative")
-    if not current.get("safe"):
+    if current_reset < previous_reset:
+        raise ValueError("reset count went backwards")
+    if current.get("safe") is not True:
         raise ValueError("clock state is not marked safe")
     return {"clock": current_clock, "reset_count": current_reset}
 
@@ -153,7 +153,7 @@ def verify_quote(quote, pcrs, nonce):
         raise ValueError("PCR digest does not match the quote")
     if attest["extra_data"] != nonce:
         raise ValueError("nonce does not match the quote")
-    clock = evaluate_clock(quote.get("clock"), quote.get("clock"))
+    clock = evaluate_clock(quote.get("previous_clock"), quote.get("clock"))
     return {
         "verified": True,
         "pcr_digest": digest,
@@ -168,7 +168,7 @@ def open_quote(quote, pcrs, nonce):
         raise ValueError("quote must be a mapping")
     if not isinstance(pcrs, dict):
         raise ValueError("PCR values must be a mapping")
-    if not isinstance(nonce, str) or not _HEX.match(nonce):
+    if not isinstance(nonce, str) or not _HEX.match(nonce) or len(nonce) % 2:
         raise ValueError("nonce must be lowercase hex")
     return {
         "stage": "received",
@@ -191,9 +191,7 @@ def advance_quote(session, stage, payload=None):
     current = session["stage"]
     current_index = STAGES.index(current)
     target_index = STAGES.index(stage)
-    if target_index <= current_index:
-        raise ValueError("quote stages only move forward")
-    if target_index < current_index + 1:
+    if target_index != current_index + 1:
         raise ValueError("quote stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
